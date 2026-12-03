@@ -1,0 +1,179 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doodle Fight</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #222; color: #fff; text-align: center; }
+  canvas { background: #fff; touch-action: none; border-radius: 8px; }
+  #game canvas { width: 100%; max-width: 800px; background: #bde3ff; }
+  .pad { display: inline-block; margin: 6px; }
+  input, select, button { font-size: 18px; margin: 4px; padding: 8px; }
+  #controls button { width: 70px; height: 60px; user-select: none; -webkit-user-select: none; touch-action: none; }
+</style>
+</head>
+<body>
+<div id="menu">
+  <h2>Doodle Fight</h2>
+  <div class="pad">Draw your character (facing right)<br><canvas id="art" width="160" height="160"></canvas></div>
+  <div class="pad">Draw your weapon (pointing right)<br><canvas id="wart" width="160" height="160"></canvas></div>
+  <div>
+    Color <input type="color" id="color" value="#000000">
+    <button id="clear">Clear</button>
+  </div>
+  <input id="name" placeholder="Your name" maxlength="12">
+  <input id="room" placeholder="Room code" value="friends">
+  <div>
+    <select id="weapon"><option value="sword">My weapon is a sword</option><option value="gun">My weapon is a gun</option></select>
+    <select id="mode"><option value="pvp">PvP fight</option><option value="tsunami">Tsunami escape</option></select>
+  </div>
+  <button id="play">Play</button>
+</div>
+<div id="game" hidden>
+  <canvas id="screen" width="800" height="400"></canvas>
+  <div id="controls">
+    <button data-k="left">◀</button><button data-k="right">▶</button>
+    <button data-k="jump">Jump</button><button data-k="attack">Hit</button>
+  </div>
+  <p>Keyboard: A/D or arrows to move, W/Up/Space to jump, F to attack</p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+
+function drawingPad(canvas) {
+  const c = canvas.getContext('2d');
+  let last = null;
+  const pos = e => {
+    const r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height];
+  };
+  const line = (a, b) => {
+    c.strokeStyle = $('color').value; c.lineWidth = 8; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(...a); c.lineTo(...b); c.stroke();
+  };
+  canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); last = pos(e); line(last, last); };
+  canvas.onpointermove = e => { if (last) { const p = pos(e); line(last, p); last = p; } };
+  canvas.onpointerup = canvas.onpointercancel = () => last = null;
+}
+drawingPad($('art'));
+drawingPad($('wart'));
+$('clear').onclick = () => ['art', 'wart'].forEach(i => $(i).getContext('2d').clearRect(0, 0, 160, 160));
+
+// Shrink drawings so they send quickly
+function shrink(canvas) {
+  const s = document.createElement('canvas');
+  s.width = s.height = 64;
+  s.getContext('2d').drawImage(canvas, 0, 0, 64, 64);
+  return s.toDataURL('image/png');
+}
+
+let ws, myId, state, level, mode, looks = {};
+const keys = { left: false, right: false, jump: false, attack: false };
+
+$('play').onclick = () => {
+  $('menu').hidden = true;
+  $('game').hidden = false;
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({
+    type: 'join', name: $('name').value, room: $('room').value.trim(), mode: $('mode').value,
+    weapon: $('weapon').value, art: shrink($('art')), weaponArt: shrink($('wart'))
+  }));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'you') myId = m.id;
+    if (m.type === 'level') { level = m.level; mode = m.mode; }
+    if (m.type === 'looks') {
+      looks = {};
+      for (const l of m.looks) {
+        const art = new Image(), weapon = new Image();
+        art.src = l.art; weapon.src = l.weaponArt;
+        looks[l.id] = { name: l.name, type: l.weapon, art, weapon };
+      }
+    }
+    if (m.type === 'state') { state = m; draw(); }
+    if (m.type === 'full') { alert('Room is full (6 players max)'); location.reload(); }
+  };
+  ws.onclose = () => { alert('Disconnected'); location.reload(); };
+};
+
+function setKey(k, down) {
+  if (keys[k] === down) return;
+  keys[k] = down;
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'keys', keys }));
+}
+const map = { KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right', KeyW: 'jump', ArrowUp: 'jump', Space: 'jump', KeyF: 'attack' };
+for (const [event, down] of [['keydown', true], ['keyup', false]]) {
+  addEventListener(event, e => {
+    if ($('game').hidden || !map[e.code]) return;
+    e.preventDefault();
+    setKey(map[e.code], down);
+  });
+}
+document.querySelectorAll('[data-k]').forEach(b => {
+  b.onpointerdown = () => setKey(b.dataset.k, true);
+  b.onpointerup = b.onpointercancel = b.onpointerleave = () => setKey(b.dataset.k, false);
+});
+
+function draw() {
+  const c = $('screen').getContext('2d');
+  c.clearRect(0, 0, 800, 400);
+  const me = state.players.find(p => p.id === myId);
+  const watch = (me && me.alive) ? me : state.players.find(p => p.alive) || me;
+  const cam = mode === 'tsunami' && watch ? watch.x - 300 : 0;
+  c.fillStyle = '#5a8f3c';
+  c.fillRect(0, 360, 800, 40);
+
+  if (mode === 'pvp') {
+    c.fillStyle = '#7a5230';
+    [[150, 260], [490, 260], [320, 170]].forEach(([x, y]) => c.fillRect(x, y, 160, 12));
+    c.fillStyle = '#000';
+    state.bullets.forEach(b => c.fillRect(b.x - 4, b.y - 2, 8, 4));
+  } else if (level) {
+    c.fillStyle = '#555';
+    for (const s of level.spikes) {
+      for (let i = 0; i < s.w; i += 15) {
+        const x = s.x + i - cam;
+        c.beginPath(); c.moveTo(x, 360); c.lineTo(x + 7.5, 340); c.lineTo(x + 15, 360); c.fill();
+      }
+    }
+    c.fillStyle = 'gold';
+    level.boosts.forEach(b => { c.beginPath(); c.arc(b.x + 20 - cam, 325, 10, 0, 7); c.fill(); });
+    c.fillStyle = 'red';
+    c.fillRect(level.end - cam, 200, 12, 160);
+  }
+
+  for (const p of state.players) {
+    const l = looks[p.id];
+    if (!l || !p.alive) continue;
+    const x = p.x - cam;
+    c.save();
+    c.translate(x + 20, p.y + 20);
+    c.scale(p.face, 1);
+    c.globalAlpha = p.stun ? 0.5 : 1;
+    // Faint box so an empty drawing is still visible
+    c.fillStyle = p.id === myId ? 'rgba(255,200,0,.35)' : 'rgba(0,0,0,.12)';
+    c.fillRect(-20, -20, 40, 40);
+    if (l.art.complete) c.drawImage(l.art, -24, -28, 48, 48);
+    if (mode === 'pvp' && l.weapon.complete) {
+      if (p.swing && l.type === 'sword') { c.translate(10, 0); c.rotate(0.7); }
+      c.drawImage(l.weapon, 8, -20, 40, 40);
+    }
+    c.restore();
+    c.fillStyle = '#000'; c.textAlign = 'center'; c.font = '13px sans-serif';
+    c.fillText(l.name + (p.boost ? ' ⚡' : ''), x + 20, p.y - 16);
+    if (mode === 'pvp') { c.fillStyle = 'red'; c.fillRect(x, p.y - 12, p.hp * 0.4, 5); }
+  }
+
+  if (mode === 'tsunami') {
+    const edge = state.wave - cam;
+    if (edge > 0) { c.fillStyle = 'rgba(0,90,200,.75)'; c.fillRect(0, 0, edge, 400); }
+  }
+  c.fillStyle = '#000'; c.font = '28px sans-serif'; c.textAlign = 'center';
+  if (state.winner) c.fillText(state.winner, 400, 80);
+  else if (me && !me.alive) c.fillText('Out! Wait for the next round', 400, 80);
+  else if (me && me.done) c.fillText('You escaped!', 400, 80);
+}
+</script>
+</body>
+</html>
